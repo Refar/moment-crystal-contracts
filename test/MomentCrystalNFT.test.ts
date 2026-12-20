@@ -14,11 +14,11 @@ describe("MomentCrystalNFT", function () {
   const MINT_PRICE = ethers.parseEther("0.0045");
 
   async function deployFixture() {
-    const [owner, treasury, alice, bob] = await ethers.getSigners();
+    const [owner, treasury, alice, bob, community] = await ethers.getSigners();
     const Factory = await ethers.getContractFactory("MomentCrystalNFT");
-    const nft = await Factory.deploy(owner.address, treasury.address, BASE_URI);
+    const nft = await Factory.deploy(owner.address, treasury.address, community.address, BASE_URI);
     await nft.waitForDeployment();
-    return { nft, owner, treasury, alice, bob };
+    return { nft, owner, treasury, alice, bob, community };
   }
 
   it("mints an exact second 1-of-1, marks genesis, stores provenance, and emits MomentClaimed", async function () {
@@ -96,12 +96,12 @@ describe("MomentCrystalNFT", function () {
     expect(balBefore - balAfter - gasCost).to.equal(MINT_PRICE);
   });
 
-  it("returns 5% ERC-2981 royalty to treasury and supports ERC-721 + ERC-2981 interfaces", async function () {
-    const { nft, treasury } = await deployFixture();
+  it("returns 5% ERC-2981 royalty to communityTreasury and supports ERC-721 + ERC-2981 interfaces", async function () {
+    const { nft, community } = await deployFixture();
     const salePrice = ethers.parseEther("1.0");
     const [receiver, royaltyAmount] = await nft.royaltyInfo(123456, salePrice);
 
-    expect(receiver).to.equal(treasury.address);
+    expect(receiver).to.equal(community.address);
     expect(royaltyAmount).to.equal(ethers.parseEther("0.05"));
     // ERC-721 = 0x80ac58cd, ERC-2981 = 0x2a55205a
     expect(await nft.supportsInterface("0x80ac58cd")).to.equal(true);
@@ -171,7 +171,7 @@ describe("MomentCrystalNFT", function () {
     });
 
     it("lets the owner lower the royalty and set it to exactly 500 bps, but never above 500", async function () {
-      const { nft, owner, treasury } = await deployFixture();
+      const { nft, owner, community } = await deployFixture();
 
       await expect(nft.connect(owner).setRoyalty(250))
         .to.emit(nft, "RoyaltyUpdated")
@@ -189,7 +189,7 @@ describe("MomentCrystalNFT", function () {
       expect(await nft.royaltyBps()).to.equal(500n);
 
       const [receiver, amount] = await nft.royaltyInfo(1, ethers.parseEther("1"));
-      expect(receiver).to.equal(treasury.address);
+      expect(receiver).to.equal(community.address);
       expect(amount).to.equal(ethers.parseEther("0.05"));
     });
 
@@ -209,11 +209,11 @@ describe("MomentCrystalNFT", function () {
     });
 
     it("emits RulesFrozen with the locked values, sets rulesFrozen, and reverts on a second call", async function () {
-      const { nft, owner, treasury } = await deployFixture();
+      const { nft, owner, treasury, community } = await deployFixture();
 
       await expect(nft.connect(owner).freezeRules())
         .to.emit(nft, "RulesFrozen")
-        .withArgs(MINT_PRICE, BASE_URI, treasury.address, 500);
+        .withArgs(MINT_PRICE, BASE_URI, treasury.address, community.address, 500);
       expect(await nft.rulesFrozen()).to.equal(true);
 
       await expect(nft.connect(owner).freezeRules()).to.be.revertedWithCustomError(
@@ -224,7 +224,7 @@ describe("MomentCrystalNFT", function () {
     });
 
     it("records the values in force at freeze time (after pre-freeze tuning)", async function () {
-      const { nft, owner, alice } = await deployFixture();
+      const { nft, owner, alice, community } = await deployFixture();
       const newPrice = ethers.parseEther("0.005");
       await nft.connect(owner).setMintPrice(newPrice);
       await nft.connect(owner).setBaseURI("ipfs://final/");
@@ -233,7 +233,7 @@ describe("MomentCrystalNFT", function () {
 
       await expect(nft.connect(owner).freezeRules())
         .to.emit(nft, "RulesFrozen")
-        .withArgs(newPrice, "ipfs://final/", alice.address, 300);
+        .withArgs(newPrice, "ipfs://final/", alice.address, community.address, 300);
     });
 
     it("reverts freezeRules for non-owners", async function () {
@@ -248,19 +248,21 @@ describe("MomentCrystalNFT", function () {
     });
 
     it("still allows every setter before the freeze", async function () {
-      const { nft, owner, alice } = await deployFixture();
+      const { nft, owner, alice, bob } = await deployFixture();
       await nft.connect(owner).setMintPrice(ethers.parseEther("0.01"));
       await nft.connect(owner).setBaseURI("https://example.test/");
       await nft.connect(owner).setTreasury(alice.address);
+      await nft.connect(owner).setCommunityTreasury(bob.address);
       await nft.connect(owner).setRoyalty(100);
       expect(await nft.mintPrice()).to.equal(ethers.parseEther("0.01"));
       expect(await nft.baseURI()).to.equal("https://example.test/");
       expect(await nft.treasury()).to.equal(alice.address);
+      expect(await nft.communityTreasury()).to.equal(bob.address);
       expect(await nft.royaltyBps()).to.equal(100n);
     });
 
     it("reverts every mutable setter with RulesAreFrozen once frozen", async function () {
-      const { nft, owner, treasury, alice } = await deployFixture();
+      const { nft, owner, treasury, alice, community } = await deployFixture();
       await nft.connect(owner).freezeRules();
 
       await expect(nft.connect(owner).setMintPrice(0)).to.be.revertedWithCustomError(
@@ -278,6 +280,9 @@ describe("MomentCrystalNFT", function () {
         nft,
         "RulesAreFrozen"
       );
+      await expect(
+        nft.connect(owner).setCommunityTreasury(alice.address)
+      ).to.be.revertedWithCustomError(nft, "RulesAreFrozen");
       // Royalty above the cap is also rejected by the freeze.
       await expect(nft.connect(owner).setRoyalty(501)).to.be.revertedWithCustomError(
         nft,
@@ -288,6 +293,7 @@ describe("MomentCrystalNFT", function () {
       expect(await nft.mintPrice()).to.equal(MINT_PRICE);
       expect(await nft.baseURI()).to.equal(BASE_URI);
       expect(await nft.treasury()).to.equal(treasury.address);
+      expect(await nft.communityTreasury()).to.equal(community.address);
       expect(await nft.royaltyBps()).to.equal(500n);
     });
 
@@ -369,9 +375,10 @@ describe("MomentCrystalNFT", function () {
       expect(after - before + gas).to.equal(MINT_PRICE);
       expect(await ethers.provider.getBalance(await nft.getAddress())).to.equal(0n);
 
-      // Royalty receiver remains the locked treasury.
+      // Royalty receiver remains the locked communityTreasury.
+      const [, , , , communitySigner] = await ethers.getSigners();
       const [receiver, amount] = await nft.royaltyInfo(ts, ethers.parseEther("1"));
-      expect(receiver).to.equal(treasury.address);
+      expect(receiver).to.equal(communitySigner.address);
       expect(amount).to.equal(ethers.parseEther("0.05"));
     });
 
@@ -383,6 +390,123 @@ describe("MomentCrystalNFT", function () {
       for (const forbidden of ["mint", "ownermint", "adminmint", "safemint", "burn", "pause", "unpause", "unfreezerules", "unfreeze"]) {
         expect(names).to.not.include(forbidden);
       }
+    });
+  });
+
+  describe("communityTreasury split (ERC-2981 royalty receiver)", function () {
+    it("stores communityTreasury separately from treasury at deployment", async function () {
+      const { nft, treasury, community } = await deployFixture();
+      expect(community.address).to.not.equal(treasury.address);
+      expect(await nft.treasury()).to.equal(treasury.address);
+      expect(await nft.communityTreasury()).to.equal(community.address);
+    });
+
+    it("constructor rejects a zero communityTreasury", async function () {
+      const [owner, treasury] = await ethers.getSigners();
+      const Factory = await ethers.getContractFactory("MomentCrystalNFT");
+      await expect(
+        Factory.deploy(owner.address, treasury.address, ethers.ZeroAddress, BASE_URI)
+      ).to.be.revertedWithCustomError(Factory, "ZeroAddress");
+    });
+
+    it("royaltyInfo returns communityTreasury, distinct from treasury", async function () {
+      const { nft, treasury, community } = await deployFixture();
+      const [receiver, amount] = await nft.royaltyInfo(42, ethers.parseEther("2"));
+      expect(receiver).to.equal(community.address);
+      expect(receiver).to.not.equal(treasury.address);
+      expect(amount).to.equal(ethers.parseEther("0.1"));
+    });
+
+    it("setTreasury changes the withdraw() recipient without changing the royaltyInfo receiver", async function () {
+      const { nft, owner, treasury, alice, bob, community } = await deployFixture();
+      const ts = (await latestTimestamp()) - 500;
+      const wordsHash = ethers.keccak256(ethers.toUtf8Bytes("split treasuries"));
+      await nft.connect(alice).claim(ts, wordsHash, { value: MINT_PRICE });
+
+      await expect(nft.connect(owner).setTreasury(bob.address))
+        .to.emit(nft, "TreasuryUpdated")
+        .withArgs(treasury.address, bob.address);
+      expect(await nft.treasury()).to.equal(bob.address);
+      expect(await nft.communityTreasury()).to.equal(community.address);
+
+      const [receiver] = await nft.royaltyInfo(ts, ethers.parseEther("1"));
+      expect(receiver).to.equal(community.address);
+
+      // withdraw() now pays the new primary treasury, not the old one or communityTreasury.
+      const oldBefore = await ethers.provider.getBalance(treasury.address);
+      const communityBefore = await ethers.provider.getBalance(community.address);
+      const newBefore = await ethers.provider.getBalance(bob.address);
+      await expect(nft.connect(owner).withdraw())
+        .to.emit(nft, "TreasuryWithdrawal")
+        .withArgs(bob.address, MINT_PRICE);
+      expect((await ethers.provider.getBalance(bob.address)) - newBefore).to.equal(MINT_PRICE);
+      expect(await ethers.provider.getBalance(treasury.address)).to.equal(oldBefore);
+      expect(await ethers.provider.getBalance(community.address)).to.equal(communityBefore);
+    });
+
+    it("setCommunityTreasury changes the royaltyInfo receiver without changing treasury", async function () {
+      const { nft, owner, treasury, alice, bob, community } = await deployFixture();
+
+      await expect(nft.connect(owner).setCommunityTreasury(bob.address))
+        .to.emit(nft, "CommunityTreasuryUpdated")
+        .withArgs(community.address, bob.address);
+      expect(await nft.communityTreasury()).to.equal(bob.address);
+      expect(await nft.treasury()).to.equal(treasury.address);
+
+      const [receiver, amount] = await nft.royaltyInfo(7, ethers.parseEther("1"));
+      expect(receiver).to.equal(bob.address);
+      expect(amount).to.equal(ethers.parseEther("0.05"));
+
+      // withdraw() still pays the unchanged primary treasury.
+      const ts = (await latestTimestamp()) - 600;
+      await nft.connect(alice).claim(ts, ethers.keccak256(ethers.toUtf8Bytes("still treasury")), { value: MINT_PRICE });
+      const before = await ethers.provider.getBalance(treasury.address);
+      await expect(nft.connect(owner).withdraw())
+        .to.emit(nft, "TreasuryWithdrawal")
+        .withArgs(treasury.address, MINT_PRICE);
+      expect((await ethers.provider.getBalance(treasury.address)) - before).to.equal(MINT_PRICE);
+    });
+
+    it("setCommunityTreasury rejects zero address and non-owners", async function () {
+      const { nft, owner, alice, community } = await deployFixture();
+      await expect(nft.connect(owner).setCommunityTreasury(ethers.ZeroAddress))
+        .to.be.revertedWithCustomError(nft, "ZeroAddress");
+      await expect(nft.connect(alice).setCommunityTreasury(alice.address))
+        .to.be.revertedWithCustomError(nft, "OwnableUnauthorizedAccount")
+        .withArgs(alice.address);
+      expect(await nft.communityTreasury()).to.equal(community.address);
+    });
+
+    it("setRoyalty preserves communityTreasury as the royalty receiver", async function () {
+      const { nft, owner, treasury, community } = await deployFixture();
+      await nft.connect(owner).setRoyalty(250);
+      let [receiver, amount] = await nft.royaltyInfo(9, ethers.parseEther("1"));
+      expect(receiver).to.equal(community.address);
+      expect(amount).to.equal(ethers.parseEther("0.025"));
+
+      // Also after the community treasury was changed.
+      await nft.connect(owner).setCommunityTreasury(treasury.address);
+      await nft.connect(owner).setCommunityTreasury(community.address);
+      await nft.connect(owner).setRoyalty(400);
+      [receiver, amount] = await nft.royaltyInfo(9, ethers.parseEther("1"));
+      expect(receiver).to.equal(community.address);
+      expect(amount).to.equal(ethers.parseEther("0.04"));
+    });
+
+    it("freezeRules emits communityTreasury in RulesFrozen and locks setCommunityTreasury", async function () {
+      const { nft, owner, treasury, alice, bob, community } = await deployFixture();
+      await nft.connect(owner).setCommunityTreasury(bob.address);
+
+      await expect(nft.connect(owner).freezeRules())
+        .to.emit(nft, "RulesFrozen")
+        .withArgs(MINT_PRICE, BASE_URI, treasury.address, bob.address, 500);
+
+      await expect(nft.connect(owner).setCommunityTreasury(alice.address))
+        .to.be.revertedWithCustomError(nft, "RulesAreFrozen");
+      expect(await nft.communityTreasury()).to.equal(bob.address);
+      const [receiver] = await nft.royaltyInfo(1, ethers.parseEther("1"));
+      expect(receiver).to.equal(bob.address);
+      expect(community.address).to.not.equal(bob.address);
     });
   });
 });
