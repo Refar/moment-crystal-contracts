@@ -148,10 +148,10 @@ describe("MomentCrystalNFT", function () {
       "OwnableUnauthorizedAccount"
     );
 
-    // Royalty > 10% reverts even for owner
-    await expect(nft.connect(owner).setRoyalty(1001))
+    // Royalty > 5% reverts even for owner
+    await expect(nft.connect(owner).setRoyalty(501))
       .to.be.revertedWithCustomError(nft, "RoyaltyTooHigh")
-      .withArgs(1001, 1000);
+      .withArgs(501, 500);
 
     // Owner triggers withdraw -> funds go to treasury
     const treasuryBefore = await ethers.provider.getBalance(treasury.address);
@@ -162,5 +162,227 @@ describe("MomentCrystalNFT", function () {
 
     expect(treasuryAfter - treasuryBefore).to.equal(MINT_PRICE * BigInt(2));
     expect(await ethers.provider.getBalance(await nft.getAddress())).to.equal(BigInt(0));
+  });
+  describe("royalty hard cap (5%)", function () {
+    it("exposes MAX_ROYALTY_BPS = 500 and defaults to 5%", async function () {
+      const { nft } = await deployFixture();
+      expect(await nft.MAX_ROYALTY_BPS()).to.equal(500n);
+      expect(await nft.royaltyBps()).to.equal(500n);
+    });
+
+    it("lets the owner lower the royalty and set it to exactly 500 bps, but never above 500", async function () {
+      const { nft, owner, treasury } = await deployFixture();
+
+      await expect(nft.connect(owner).setRoyalty(250))
+        .to.emit(nft, "RoyaltyUpdated")
+        .withArgs(500, 250);
+      expect(await nft.royaltyBps()).to.equal(250n);
+
+      await nft.connect(owner).setRoyalty(500);
+      expect(await nft.royaltyBps()).to.equal(500n);
+
+      for (const bps of [501, 750, 1000, 10000]) {
+        await expect(nft.connect(owner).setRoyalty(bps))
+          .to.be.revertedWithCustomError(nft, "RoyaltyTooHigh")
+          .withArgs(bps, 500);
+      }
+      expect(await nft.royaltyBps()).to.equal(500n);
+
+      const [receiver, amount] = await nft.royaltyInfo(1, ethers.parseEther("1"));
+      expect(receiver).to.equal(treasury.address);
+      expect(amount).to.equal(ethers.parseEther("0.05"));
+    });
+
+    it("reverts setRoyalty for non-owners", async function () {
+      const { nft, alice } = await deployFixture();
+      await expect(nft.connect(alice).setRoyalty(100)).to.be.revertedWithCustomError(
+        nft,
+        "OwnableUnauthorizedAccount"
+      );
+    });
+  });
+
+  describe("freezeRules (BTC-style immutability)", function () {
+    it("starts unfrozen", async function () {
+      const { nft } = await deployFixture();
+      expect(await nft.rulesFrozen()).to.equal(false);
+    });
+
+    it("emits RulesFrozen with the locked values, sets rulesFrozen, and reverts on a second call", async function () {
+      const { nft, owner, treasury } = await deployFixture();
+
+      await expect(nft.connect(owner).freezeRules())
+        .to.emit(nft, "RulesFrozen")
+        .withArgs(MINT_PRICE, BASE_URI, treasury.address, 500);
+      expect(await nft.rulesFrozen()).to.equal(true);
+
+      await expect(nft.connect(owner).freezeRules()).to.be.revertedWithCustomError(
+        nft,
+        "RulesAreFrozen"
+      );
+      expect(await nft.rulesFrozen()).to.equal(true);
+    });
+
+    it("records the values in force at freeze time (after pre-freeze tuning)", async function () {
+      const { nft, owner, alice } = await deployFixture();
+      const newPrice = ethers.parseEther("0.005");
+      await nft.connect(owner).setMintPrice(newPrice);
+      await nft.connect(owner).setBaseURI("ipfs://final/");
+      await nft.connect(owner).setTreasury(alice.address);
+      await nft.connect(owner).setRoyalty(300);
+
+      await expect(nft.connect(owner).freezeRules())
+        .to.emit(nft, "RulesFrozen")
+        .withArgs(newPrice, "ipfs://final/", alice.address, 300);
+    });
+
+    it("reverts freezeRules for non-owners", async function () {
+      const { nft, treasury, alice } = await deployFixture();
+      await expect(nft.connect(alice).freezeRules())
+        .to.be.revertedWithCustomError(nft, "OwnableUnauthorizedAccount")
+        .withArgs(alice.address);
+      await expect(nft.connect(treasury).freezeRules())
+        .to.be.revertedWithCustomError(nft, "OwnableUnauthorizedAccount")
+        .withArgs(treasury.address);
+      expect(await nft.rulesFrozen()).to.equal(false);
+    });
+
+    it("still allows every setter before the freeze", async function () {
+      const { nft, owner, alice } = await deployFixture();
+      await nft.connect(owner).setMintPrice(ethers.parseEther("0.01"));
+      await nft.connect(owner).setBaseURI("https://example.test/");
+      await nft.connect(owner).setTreasury(alice.address);
+      await nft.connect(owner).setRoyalty(100);
+      expect(await nft.mintPrice()).to.equal(ethers.parseEther("0.01"));
+      expect(await nft.baseURI()).to.equal("https://example.test/");
+      expect(await nft.treasury()).to.equal(alice.address);
+      expect(await nft.royaltyBps()).to.equal(100n);
+    });
+
+    it("reverts every mutable setter with RulesAreFrozen once frozen", async function () {
+      const { nft, owner, treasury, alice } = await deployFixture();
+      await nft.connect(owner).freezeRules();
+
+      await expect(nft.connect(owner).setMintPrice(0)).to.be.revertedWithCustomError(
+        nft,
+        "RulesAreFrozen"
+      );
+      await expect(
+        nft.connect(owner).setBaseURI("https://evil.test/")
+      ).to.be.revertedWithCustomError(nft, "RulesAreFrozen");
+      await expect(nft.connect(owner).setTreasury(alice.address)).to.be.revertedWithCustomError(
+        nft,
+        "RulesAreFrozen"
+      );
+      await expect(nft.connect(owner).setRoyalty(0)).to.be.revertedWithCustomError(
+        nft,
+        "RulesAreFrozen"
+      );
+      // Royalty above the cap is also rejected by the freeze.
+      await expect(nft.connect(owner).setRoyalty(501)).to.be.revertedWithCustomError(
+        nft,
+        "RulesAreFrozen"
+      );
+
+      // State is unchanged.
+      expect(await nft.mintPrice()).to.equal(MINT_PRICE);
+      expect(await nft.baseURI()).to.equal(BASE_URI);
+      expect(await nft.treasury()).to.equal(treasury.address);
+      expect(await nft.royaltyBps()).to.equal(500n);
+    });
+
+    it("locks ownership transfer and renounce once frozen", async function () {
+      const { nft, owner, alice } = await deployFixture();
+      await nft.connect(owner).freezeRules();
+
+      await expect(
+        nft.connect(owner).transferOwnership(alice.address)
+      ).to.be.revertedWithCustomError(nft, "RulesAreFrozen");
+      await expect(nft.connect(owner).renounceOwnership()).to.be.revertedWithCustomError(
+        nft,
+        "RulesAreFrozen"
+      );
+      expect(await nft.owner()).to.equal(owner.address);
+    });
+
+    it("keeps minting new seconds, Genesis marking, and duplicate-second rejection after freeze", async function () {
+      const { nft, owner, alice, bob } = await deployFixture();
+      const ts1 = (await latestTimestamp()) - 300;
+      const wordsHash = ethers.keccak256(ethers.toUtf8Bytes("after the freeze"));
+
+      // Claim one second before the freeze.
+      await nft.connect(alice).claim(ts1, wordsHash, { value: MINT_PRICE });
+      await nft.connect(owner).freezeRules();
+
+      // New seconds can still be claimed after the freeze.
+      const ts2 = ts1 + 1;
+      const tx = await nft.connect(bob).claim(ts2, wordsHash, { value: MINT_PRICE });
+      await expect(tx).to.emit(nft, "MomentClaimed");
+      expect(await nft.ownerOf(ts2)).to.equal(bob.address);
+      expect(await nft.isGenesis(ts2)).to.equal(true);
+      expect(await nft.totalMinted()).to.equal(2n);
+      expect(await nft.GENESIS_EPOCH_CAP()).to.equal(10_000n);
+      expect(await nft.tokenURI(ts2)).to.equal(BASE_URI + ts2.toString());
+
+      // An already-claimed second (claimed before or after the freeze) can never be re-minted.
+      await expect(
+        nft.connect(bob).claim(ts1, wordsHash, { value: MINT_PRICE })
+      ).to.be.revertedWithCustomError(nft, "SecondAlreadyClaimed").withArgs(ts1);
+      await expect(
+        nft.connect(alice).claim(ts2, wordsHash, { value: MINT_PRICE })
+      ).to.be.revertedWithCustomError(nft, "SecondAlreadyClaimed").withArgs(ts2);
+
+      // Transfers still work after the freeze; the second stays claimed.
+      await nft.connect(alice).transferFrom(alice.address, bob.address, ts1);
+      expect(await nft.ownerOf(ts1)).to.equal(bob.address);
+      await expect(
+        nft.connect(alice).claim(ts1, wordsHash, { value: MINT_PRICE })
+      ).to.be.revertedWithCustomError(nft, "SecondAlreadyClaimed").withArgs(ts1);
+    });
+
+    it("withdraws to the now-immutable treasury after freeze, callable by owner or treasury", async function () {
+      const { nft, owner, treasury, alice, bob } = await deployFixture();
+      await nft.connect(owner).freezeRules();
+
+      const ts = (await latestTimestamp()) - 400;
+      const wordsHash = ethers.keccak256(ethers.toUtf8Bytes("treasury after freeze"));
+      await nft.connect(alice).claim(ts, wordsHash, { value: MINT_PRICE });
+
+      // Outsiders still cannot withdraw.
+      await expect(nft.connect(bob).withdraw())
+        .to.be.revertedWithCustomError(nft, "UnauthorizedWithdrawal")
+        .withArgs(bob.address);
+
+      let before = await ethers.provider.getBalance(treasury.address);
+      await expect(nft.connect(owner).withdraw())
+        .to.emit(nft, "TreasuryWithdrawal")
+        .withArgs(treasury.address, MINT_PRICE);
+      expect((await ethers.provider.getBalance(treasury.address)) - before).to.equal(MINT_PRICE);
+
+      // Treasury itself can also withdraw after the freeze.
+      await nft.connect(bob).claim(ts + 1, wordsHash, { value: MINT_PRICE });
+      before = await ethers.provider.getBalance(treasury.address);
+      const tx = await nft.connect(treasury).withdraw();
+      const receipt = await tx.wait();
+      const gas = receipt!.gasUsed * receipt!.gasPrice;
+      const after = await ethers.provider.getBalance(treasury.address);
+      expect(after - before + gas).to.equal(MINT_PRICE);
+      expect(await ethers.provider.getBalance(await nft.getAddress())).to.equal(0n);
+
+      // Royalty receiver remains the locked treasury.
+      const [receiver, amount] = await nft.royaltyInfo(ts, ethers.parseEther("1"));
+      expect(receiver).to.equal(treasury.address);
+      expect(amount).to.equal(ethers.parseEther("0.05"));
+    });
+
+    it("exposes no admin mint, burn, or pause functions", async function () {
+      const { nft } = await deployFixture();
+      const names = nft.interface.fragments
+        .filter((f) => f.type === "function")
+        .map((f) => (f as { name: string }).name.toLowerCase());
+      for (const forbidden of ["mint", "ownermint", "adminmint", "safemint", "burn", "pause", "unpause", "unfreezerules", "unfreeze"]) {
+        expect(names).to.not.include(forbidden);
+      }
+    });
   });
 });

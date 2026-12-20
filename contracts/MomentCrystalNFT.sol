@@ -12,12 +12,17 @@ import {Strings} from "@openzeppelin/contracts/utils/Strings.sol";
  * @notice 1-of-1 per second ERC-721 + ERC-2981 collection on Base.
  *         Each tokenId is a Unix timestamp in seconds (uint256). Once claimed,
  *         that exact second can never be minted again by anyone.
+ * @dev BTC-style immutability: the owner may call `freezeRules()` exactly once.
+ *      After that, mint price, base URI, treasury and royalty are permanently
+ *      locked. Claiming, Genesis marking, transfers and treasury withdrawals
+ *      keep working after the freeze. There is no unfreeze, admin mint, burn
+ *      or pause.
  */
 contract MomentCrystalNFT is ERC721, ERC2981, Ownable, ReentrancyGuard {
     using Strings for uint256;
 
     uint256 public constant GENESIS_EPOCH_CAP = 10_000;
-    uint96 public constant MAX_ROYALTY_BPS = 1000; // 10% hard cap for collector trust
+    uint96 public constant MAX_ROYALTY_BPS = 500; // 5% hard cap for collector trust
     uint96 public constant DEFAULT_ROYALTY_BPS = 500; // 5% ERC-2981 resale royalty
     uint256 public constant DEFAULT_MINT_PRICE = 0.0045 ether;
 
@@ -26,6 +31,9 @@ contract MomentCrystalNFT is ERC721, ERC2981, Ownable, ReentrancyGuard {
     address public treasury;
     uint96 public royaltyBps;
     string private _baseTokenURI;
+
+    /// @notice True once the owner has permanently frozen all mutable rules.
+    bool public rulesFrozen;
 
     mapping(uint256 => bool) public isGenesis;
     mapping(uint256 => bytes32) public momentHash;
@@ -43,6 +51,8 @@ contract MomentCrystalNFT is ERC721, ERC2981, Ownable, ReentrancyGuard {
     event RoyaltyUpdated(uint96 previousBps, uint96 newBps);
     event BaseURIUpdated(string newBaseURI);
     event TreasuryWithdrawal(address indexed treasury, uint256 amount);
+    /// @notice Emitted once, when the rules are permanently frozen at these values.
+    event RulesFrozen(uint256 mintPrice, string baseTokenURI, address treasury, uint96 royaltyBps);
 
     error InvalidTimestamp(uint256 timestampSec);
     error SecondAlreadyClaimed(uint256 timestampSec);
@@ -53,6 +63,12 @@ contract MomentCrystalNFT is ERC721, ERC2981, Ownable, ReentrancyGuard {
     error NothingToWithdraw();
     error TransferFailed();
     error RefundFailed();
+    error RulesAreFrozen();
+
+    modifier whenRulesNotFrozen() {
+        if (rulesFrozen) revert RulesAreFrozen();
+        _;
+    }
 
     constructor(
         address initialOwner,
@@ -120,18 +136,29 @@ contract MomentCrystalNFT is ERC721, ERC2981, Ownable, ReentrancyGuard {
         return _baseTokenURI;
     }
 
-    function setMintPrice(uint256 newPrice) external onlyOwner {
+    /**
+     * @notice Permanently and irreversibly lock mint price, base URI, treasury and royalty.
+     * @dev One-way: can only succeed once. Ownership transfer/renounce is also locked
+     *      by the freeze. `claim`, transfers and `withdraw` (to the locked treasury)
+     *      continue to work.
+     */
+    function freezeRules() external onlyOwner whenRulesNotFrozen {
+        rulesFrozen = true;
+        emit RulesFrozen(mintPrice, _baseTokenURI, treasury, royaltyBps);
+    }
+
+    function setMintPrice(uint256 newPrice) external onlyOwner whenRulesNotFrozen {
         uint256 prev = mintPrice;
         mintPrice = newPrice;
         emit MintPriceUpdated(prev, newPrice);
     }
 
-    function setBaseURI(string calldata newBaseURI) external onlyOwner {
+    function setBaseURI(string calldata newBaseURI) external onlyOwner whenRulesNotFrozen {
         _baseTokenURI = newBaseURI;
         emit BaseURIUpdated(newBaseURI);
     }
 
-    function setTreasury(address newTreasury) external onlyOwner {
+    function setTreasury(address newTreasury) external onlyOwner whenRulesNotFrozen {
         if (newTreasury == address(0)) revert ZeroAddress();
         address prev = treasury;
         treasury = newTreasury;
@@ -139,7 +166,7 @@ contract MomentCrystalNFT is ERC721, ERC2981, Ownable, ReentrancyGuard {
         emit TreasuryUpdated(prev, newTreasury);
     }
 
-    function setRoyalty(uint96 feeNumerator) external onlyOwner {
+    function setRoyalty(uint96 feeNumerator) external onlyOwner whenRulesNotFrozen {
         if (feeNumerator > MAX_ROYALTY_BPS) {
             revert RoyaltyTooHigh(feeNumerator, MAX_ROYALTY_BPS);
         }
@@ -149,6 +176,9 @@ contract MomentCrystalNFT is ERC721, ERC2981, Ownable, ReentrancyGuard {
         emit RoyaltyUpdated(prev, feeNumerator);
     }
 
+    /**
+     * @notice Send the full contract balance to `treasury`. Works after `freezeRules()`.
+     */
     function withdraw() external nonReentrant {
         if (msg.sender != owner() && msg.sender != treasury) {
             revert UnauthorizedWithdrawal(msg.sender);
@@ -160,6 +190,16 @@ contract MomentCrystalNFT is ERC721, ERC2981, Ownable, ReentrancyGuard {
         if (!sent) revert TransferFailed();
 
         emit TreasuryWithdrawal(treasury, balance);
+    }
+
+    /// @dev After the freeze, ownership itself is locked so no future owner change is possible.
+    function transferOwnership(address newOwner) public override onlyOwner whenRulesNotFrozen {
+        super.transferOwnership(newOwner);
+    }
+
+    /// @dev After the freeze, ownership cannot be renounced.
+    function renounceOwnership() public override onlyOwner whenRulesNotFrozen {
+        super.renounceOwnership();
     }
 
     function supportsInterface(bytes4 interfaceId) public view override(ERC721, ERC2981) returns (bool) {
